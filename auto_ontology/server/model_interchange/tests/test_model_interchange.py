@@ -344,6 +344,53 @@ def test_assemble_export_document_keeps_in_scope_references() -> None:
     assert document.semantic_layer.terms[0].represents == ["tbl-1"]
 
 
+def test_assemble_export_document_keeps_term_generation_provenance() -> None:
+    rows = _export_rows()
+    rows["terms"][0]["generation_status"] = "fallback"
+    rows["terms"][0]["generation_note"] = "the model returned no structured result"
+
+    document = assemble_export_document(
+        rows,
+        dialect_by_db_name={"retail": "sqlite"},
+        sql_column_resolver=lambda _sql, _db: [],
+    )
+
+    term = document.semantic_layer.terms[0]
+    assert term.generation_status == "fallback"
+    assert term.generation_note == "the model returned no structured result"
+
+
+def test_legacy_term_without_generation_fields_defaults_to_generated() -> None:
+    document = AutoOntologyModelDocument.model_validate(
+        {
+            "semantic_layer": {
+                "terms": [{"id": "term-1", "name": "Order"}],
+            }
+        }
+    )
+
+    term = document.semantic_layer.terms[0]
+    assert term.generation_status == "generated"
+    assert term.generation_note is None
+
+
+def test_unknown_term_generation_status_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        AutoOntologyModelDocument.model_validate(
+            {
+                "semantic_layer": {
+                    "terms": [
+                        {
+                            "id": "term-1",
+                            "name": "Order",
+                            "generation_status": "unknown",
+                        }
+                    ],
+                }
+            }
+        )
+
+
 def test_assemble_export_document_drops_sql_attributes_of_absent_terms() -> None:
     rows = _export_rows()
     rows["terms"] = []
@@ -809,6 +856,29 @@ def test_flush_import_embeddings_skips_without_api_key(
     assert result["data_rows"] == 0
 
 
+@patch("auto_ontology.server.model_interchange.embed.get_data_vdb")
+@patch(
+    "auto_ontology.server.model_interchange.embed._embed_and_ingest_rows",
+    return_value=1,
+)
+@patch(
+    "auto_ontology.server.model_interchange.embed.resolve",
+    side_effect=lambda _prefix, field: (
+        "bedrock/global.cohere.embed-v4:0" if field == "MODEL" else ""
+    ),
+)
+def test_flush_import_embeddings_needs_no_api_key_for_a_bedrock_model(
+    _mock_resolve: MagicMock,
+    mock_ingest: MagicMock,
+    _mock_data_vdb: MagicMock,
+) -> None:
+    """A bedrock/ model authenticates with the AWS credential chain."""
+    buffer = ImportEmbedBuffer(data_rows=[{"text": "x"}])
+    result = flush_import_embeddings(buffer)
+    assert result == {"skipped": False, "data_rows": 1, "semantic_rows": 0}
+    mock_ingest.assert_called_once()
+
+
 def test_build_catalog_embed_rows_match_tabular_shape() -> None:
     column_row = build_column_data_row(
         live_id="col-live",
@@ -837,15 +907,15 @@ def test_build_catalog_embed_rows_match_tabular_shape() -> None:
 
 @patch("auto_ontology.dal.model_interchange.get_schemas")
 @patch("auto_ontology.dal.model_interchange.get_dialects")
-@patch("auto_ontology.dal.model_interchange.validate_sql")
+@patch("auto_ontology.dal.model_interchange.parse_query_single")
 def test_resolve_sql_column_ids_returns_parser_column_ids(
-    mock_validate: MagicMock,
+    mock_parse: MagicMock,
     mock_dialects: MagicMock,
     mock_schemas: MagicMock,
 ) -> None:
     mock_dialects.return_value = ["sqlite"]
     mock_schemas.return_value = {}
-    mock_validate.return_value.get_column_ids.return_value = ["col-1", "col-2"]
+    mock_parse.return_value.get_column_ids.return_value = ["col-1", "col-2"]
 
     assert resolve_sql_column_ids("SELECT id FROM orders", "retail") == [
         "col-1",

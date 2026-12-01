@@ -7,11 +7,12 @@
 import contextlib
 import threading
 import time
+import warnings
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel
 
 from auto_ontology.utils import llm_invoke
@@ -78,7 +79,7 @@ def test_a_client_exposing_model_instead_of_model_name_still_matches() -> None:
 
 
 def _interleaved() -> list[BaseMessage]:
-    """The shape sql_from_semantic sends: system, user, system, system, user."""
+    """An interleaved shape: system, user, system, system, user."""
     return [
         SystemMessage(content="role"),
         HumanMessage(content="question"),
@@ -497,3 +498,227 @@ def test_missing_reasoning_client_keeps_the_original_failure(monkeypatch: Any) -
     monkeypatch.setattr(llm_invoke, "get_llm_client", unavailable)
 
     assert llm_invoke.invoke_with_structured_output(primary, [], _Schema) is None
+
+
+_BEDROCK_SONNET = "bedrock/global.anthropic.claude-sonnet-5-5"
+
+
+def test_bedrock_models_get_a_converse_client(monkeypatch: Any, tmp_path: Any) -> None:
+    """The prefix only routes, and the endpoint/key never reach the client."""
+    from langchain_aws import ChatBedrockConverse
+
+    # The client resolves credentials when it is built: keep the developer's
+    # ~/.aws (and any AWS_PROFILE from .env) out of it.
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_REGION", "ap-northeast-2")
+
+    client = llm_invoke._build_client(
+        model=_BEDROCK_SONNET,
+        api_key="",
+        base_url="https://integrate.api.nvidia.com/v1",
+        temperature=0.0,
+        max_tokens=1024,
+    )
+
+    assert isinstance(client, ChatBedrockConverse)
+    assert client.model_id == "global.anthropic.claude-sonnet-5-5"
+    assert client.endpoint_url is None
+    assert client.temperature == 0.0
+    # Claude Sonnet 5.5 takes no sampling parameters and no forced tool use.
+    # langchain-aws knows both, so the temperature above never reaches Bedrock.
+    assert client.profile is not None and client.profile["temperature"] is False
+    assert client.supports_tool_choice_values == ("auto",)
+    assert llm_invoke._is_claude(client)
+
+
+def test_bedrock_models_need_no_api_key(monkeypatch: Any) -> None:
+    sentinel = object()
+    monkeypatch.setattr(llm_invoke, "_API_KEY", "")
+    monkeypatch.setattr(llm_invoke, "_NON_REASONING_API_KEY", "")
+    monkeypatch.setattr(llm_invoke, "_build_client", lambda **_kwargs: sentinel)
+
+    assert llm_invoke.get_llm_client(model=_BEDROCK_SONNET) is sentinel
+    assert llm_invoke.get_non_reasoning_llm_client(model=_BEDROCK_SONNET) is sentinel
+    with pytest.raises(EnvironmentError):
+        llm_invoke.get_llm_client(model="nvidia/nemotron-3.5-lightning-30b-a3b")
+
+
+def test_text_calls_skip_the_reasoning_block_of_a_thinking_model() -> None:
+    """Claude on Bedrock answers after a reasoning block with an opaque signature."""
+    reply = AIMessage(
+        content=[
+            {
+                "type": "reasoning_content",
+                "reasoning_content": {"text": "", "signature": "opaque"},
+            },
+            {"type": "text", "text": "12"},
+        ]
+    )
+    llm = MagicMock()
+    llm.invoke.return_value = reply
+
+    assert llm_invoke.invoke_text(llm, "how many pallets?") == "12"
+    assert llm_invoke.safe_invoke_text(llm, "how many pallets?") == "12"
+
+
+def test_bedrock_throttling_and_timeouts_are_retryable() -> None:
+    from botocore.exceptions import ClientError, ReadTimeoutError
+
+    def bedrock_error(code: str) -> ClientError:
+        return ClientError({"Error": {"Code": code, "Message": "x"}}, "Converse")
+
+    assert llm_invoke._is_retryable(bedrock_error("ThrottlingException"))
+    assert llm_invoke._is_retryable(bedrock_error("ServiceUnavailableException"))
+    assert llm_invoke._is_retryable(bedrock_error("ModelTimeoutException"))
+    assert llm_invoke._is_retryable(ReadTimeoutError(endpoint_url="https://bedrock"))
+    assert not llm_invoke._is_retryable(bedrock_error("AccessDeniedException"))
+    assert not llm_invoke._is_retryable(bedrock_error("ValidationException"))
+
+
+class _GuidedAnswer(llm_invoke.StrictLLMOutputModel):
+    name: str
+
+
+class _FakeResponse:
+    def __init__(self, content: str) -> None:
+        self._content = content
+
+    def json(self) -> dict:
+        return {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": self._content},
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+
+
+def _hosted_chat_nvidia(
+    monkeypatch: pytest.MonkeyPatch,
+    contents: list[str],
+    base_url: str = "https://integrate.api.nvidia.com/v1",
+) -> tuple[Any, list[dict]]:
+    """A real ``ChatNVIDIA`` whose HTTP call returns *contents* in turn."""
+    from langchain_nvidia_ai_endpoints import ChatNVIDIA
+    from langchain_nvidia_ai_endpoints._common import _NVIDIABaseClient
+
+    # The pinned SDK does not know this model, so constructing the client would
+    # list models over the network (GET {base_url}/models). Serve an empty list.
+    monkeypatch.setattr(_NVIDIABaseClient, "available_models", property(lambda _s: []))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        client = ChatNVIDIA(
+            model="nvidia/nemotron-3.5-lightning-30b-a3b",
+            api_key="nvapi-test",
+            base_url=base_url,
+        )
+    payloads: list[dict] = []
+    replies = iter(contents)
+
+    def get_req(
+        _self: object, payload: dict, extra_headers: dict | None = None
+    ) -> _FakeResponse:
+        payloads.append(payload)
+        return _FakeResponse(next(replies))
+
+    monkeypatch.setattr(type(client._client), "get_req", get_req)
+    monkeypatch.setattr(llm_invoke.time, "sleep", lambda _s: None)
+    return client, payloads
+
+
+def test_chat_nvidia_sends_guided_json_at_the_payload_top_level(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The hosted endpoint rejects ``nvext.guided_json`` (400) and answers
+    ``response_format`` with empty content; only top-level ``guided_json`` works.
+    """
+    client, payloads = _hosted_chat_nvidia(monkeypatch, ['{"name": "x"}'])
+
+    result = llm_invoke.safe_invoke_with_structured_output(
+        client, [HumanMessage(content="q")], _GuidedAnswer
+    )
+
+    assert result == _GuidedAnswer(name="x")
+    assert len(payloads) == 1
+    assert payloads[0]["guided_json"] == _GuidedAnswer.model_json_schema()
+    assert payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "nvext" not in payloads[0]
+    assert "response_format" not in payloads[0]
+
+
+def test_self_hosted_chat_nvidia_can_fall_back_to_response_format(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, payloads = _hosted_chat_nvidia(
+        monkeypatch, ["", "", '{"name": "x"}'], base_url="http://localhost:8000/v1"
+    )
+
+    result = llm_invoke.safe_invoke_with_structured_output(
+        client, [HumanMessage(content="q")], _GuidedAnswer
+    )
+
+    assert result == _GuidedAnswer(name="x")
+    assert payloads[-1]["response_format"]["type"] == "json_schema"
+    assert "chat_template_kwargs" not in payloads[0]
+
+
+def test_bound_chat_nvidia_keeps_its_bound_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, payloads = _hosted_chat_nvidia(monkeypatch, ['{"name": "x"}'])
+
+    result = llm_invoke.safe_invoke_with_structured_output(
+        client.bind(max_tokens=7), [HumanMessage(content="q")], _GuidedAnswer
+    )
+
+    assert result == _GuidedAnswer(name="x")
+    assert payloads[0]["max_tokens"] == 7
+    assert "guided_json" in payloads[0]
+
+
+def test_chat_nvidia_malformed_answer_reaches_the_validation_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, payloads = _hosted_chat_nvidia(
+        monkeypatch, ['{"name": "x", "extra": 1}', '```json\n{"name": "y"}\n```']
+    )
+
+    result = llm_invoke.safe_invoke_with_structured_output(
+        client, [HumanMessage(content="q")], _GuidedAnswer
+    )
+
+    assert result == _GuidedAnswer(name="y")
+    assert len(payloads) == 2
+    assert "did not validate" in payloads[1]["messages"][-1]["content"]
+
+
+def test_chat_nvidia_empty_answer_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, payloads = _hosted_chat_nvidia(monkeypatch, ["", '{"name": "x"}'])
+
+    result = llm_invoke.safe_invoke_with_structured_output(
+        client, [HumanMessage(content="q")], _GuidedAnswer
+    )
+
+    assert result == _GuidedAnswer(name="x")
+    assert len(payloads) == 2
+
+
+def test_other_clients_keep_with_structured_output() -> None:
+    llm = MagicMock()
+    llm.model_name = "openai/gpt-5"
+    llm.with_structured_output.return_value.invoke.return_value = _GuidedAnswer(
+        name="x"
+    )
+
+    result = llm_invoke.safe_invoke_with_structured_output(
+        llm, [HumanMessage(content="q")], _GuidedAnswer
+    )
+
+    assert result == _GuidedAnswer(name="x")
+    llm.with_structured_output.assert_called_once()
+    assert not llm.bind.called
